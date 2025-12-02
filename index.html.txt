@@ -1,0 +1,618 @@
+<!DOCTYPE html>
+<html lang="pt">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Registro de Presença Fiel - Pronto para Publicar</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700&display=swap" rel="stylesheet">
+    <style>
+        body { font-family: 'Inter', sans-serif; background-color: #f7f9fb; }
+        .tab-button.active {
+            border-bottom: 3px solid #6366f1; /* Cor indigo-500 */
+            color: #1e3a8a; /* Cor darker blue */
+            font-weight: 600;
+        }
+    </style>
+</head>
+<body>
+
+<div id="app" class="min-h-screen">
+    <!-- O conteúdo da aplicação será carregado aqui -->
+</div>
+
+<script type="module">
+    import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+    import { getAuth, signInAnonymously, onAuthStateChanged, signOut } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+    import { getFirestore, doc, setDoc, getDoc, updateDoc, deleteDoc, onSnapshot, collection, query, where, getDocs, addDoc, serverTimestamp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+    import { getFunctions, httpsCallable } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-functions.js";
+
+    // Variáveis globais para Firebase e estado
+    let db;
+    let auth;
+    let userId = null;
+
+    // AVISO: SUBSTITUA ESTA CONFIGURAÇÃO PELAS SUAS CREDENCIAIS REAIS DO FIREBASE
+    const firebaseConfig = {
+      "apiKey": "AIzaSyCqmH056gZlJXraGUZxTASD7z2KlDAWMlI",
+      "authDomain": "app-presenca-igreja.firebaseapp.com",
+      "projectId": "app-presenca-igreja",
+      "storageBucket": "app-presenca-igreja.firebasestorage.app",
+      "messagingSenderId": "1088355700232",
+      "appId": "1:1088355700232:web:5d9e215a42e8a588260bbd"
+    };
+
+    // Definições de Funções e Constantes
+    const ROLES = {
+        VISITANTE: 1,
+        MEMBRO: 2,
+        DIACONO: 3,
+        PASTOR: 4,
+        ADMINISTRADOR: 5
+    };
+    const ROLE_NAMES = ['N/A', 'Visitante', 'Membro', 'Diácono', 'Pastor', 'Administrador'];
+
+    // Estado da Aplicação
+    let appState = {
+        currentPage: 'presenca', // 'presenca', 'perfil', 'admin'
+        loading: true,
+        userProfile: null,
+        profiles: [], // Todos os perfis para o Admin
+        eventos: [],
+        registros: [],
+        adminReport: null,
+        selectedEventId: null,
+    };
+
+    // UTILS
+    function setAppState(newState) {
+        appState = { ...appState, ...newState };
+        renderApp();
+    }
+
+    function setLoadingState(isLoading, message = 'A carregar...') {
+        setAppState({ loading: isLoading, loadingMessage: message });
+    }
+
+    function showMessage(text, type = 'success') {
+        const msgEl = document.getElementById('app-message');
+        if (msgEl) {
+            msgEl.textContent = text;
+            msgEl.className = `p-3 rounded-lg shadow-md text-center mb-4 ${type === 'success' ? 'bg-green-100 text-green-700' : 'bg-red-100 text-red-700'}`;
+            clearTimeout(window.messageTimeout);
+            window.messageTimeout = setTimeout(() => {
+                msgEl.textContent = '';
+                msgEl.className = '';
+            }, 5000);
+        }
+    }
+
+    function getRoleName(roleId) {
+        return ROLE_NAMES[roleId] || 'Desconhecido';
+    }
+
+    function getFormattedDate(timestamp) {
+        if (!timestamp) return 'N/A';
+        const date = timestamp.toDate ? timestamp.toDate() : new Date(timestamp);
+        return date.toLocaleDateString('pt-PT', { day: '2-digit', month: '2-digit', year: 'numeric' });
+    }
+
+    // FIREBASE E INICIALIZAÇÃO
+
+    async function ensureInitialData() {
+        // Garante que existe um perfil para o utilizador
+        const userDocRef = doc(db, 'perfis', userId);
+        const userDoc = await getDoc(userDocRef);
+
+        if (!userDoc.exists()) {
+            // Cria um perfil inicial como 'Visitante'
+            await setDoc(userDocRef, {
+                nome: `Visitante-${userId.substring(0, 4)}`,
+                funcao: ROLES.VISITANTE, // Visitante
+                createdAt: serverTimestamp(),
+            });
+            showMessage("Bem-vindo! O seu perfil foi criado como Visitante.", 'success');
+        }
+    }
+
+    async function initializeFirebase() {
+        setLoadingState(true, 'A ligar ao Firebase e a autenticar...');
+        try {
+            const app = initializeApp(firebaseConfig);
+            db = getFirestore(app);
+            auth = getAuth(app);
+            
+            // Tenta o login anónimo
+            await signInAnonymously(auth);
+
+            onAuthStateChanged(auth, async (user) => {
+                if (user) {
+                    userId = user.uid;
+                    await ensureInitialData();
+                    setupRealtimeListeners();
+                } else {
+                    setLoadingState(false);
+                    showMessage("Erro de autenticação. Não foi possível iniciar a sessão anónima.", 'error');
+                }
+            });
+        } catch (error) {
+            console.error("Erro ao inicializar Firebase ou autenticar:", error);
+            document.getElementById('app').innerHTML = `<div class="p-10 text-center text-red-700">Erro fatal ao carregar o aplicativo. Verifique as credenciais do console e do Firebase.</div>`;
+            setLoadingState(false);
+        }
+    }
+
+    // LISTENERS EM TEMPO REAL
+    function setupRealtimeListeners() {
+        setLoadingState(true, 'A carregar dados em tempo real...');
+        
+        // 1. Perfil do Utilizador
+        const userDocRef = doc(db, 'perfis', userId);
+        onSnapshot(userDocRef, (docSnapshot) => {
+            if (docSnapshot.exists()) {
+                setAppState({ userProfile: { id: docSnapshot.id, ...docSnapshot.data() } });
+                console.log("Perfil carregado:", appState.userProfile.funcao);
+            } else {
+                // Caso o perfil tenha sido apagado, re-cria
+                ensureInitialData();
+            }
+        }, (error) => {
+            console.error("Erro ao ouvir perfil:", error);
+            showMessage("Erro ao carregar o seu perfil.", 'error');
+        });
+
+        // 2. Eventos (para todos)
+        const eventosColRef = collection(db, 'eventos');
+        onSnapshot(eventosColRef, (snapshot) => {
+            const eventosData = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+            // Ordena pelo mais recente
+            eventosData.sort((a, b) => (b.dataEvento.toDate().getTime() - a.dataEvento.toDate().getTime()));
+            setAppState({ eventos: eventosData });
+        }, (error) => {
+            console.error("Erro ao ouvir eventos:", error);
+        });
+
+        // 3. Perfis e Registros (para o Admin) - Carregados no render do Admin
+        
+        setLoadingState(false);
+    }
+
+    // ADMIN FUNÇÕES ESPECÍFICAS
+    async function loadAdminData() {
+        if (!db) return;
+
+        // Carregar todos os Perfis
+        const perfisColRef = collection(db, 'perfis');
+        const perfisSnapshot = await getDocs(perfisColRef);
+        const allProfiles = perfisSnapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+        
+        // Carregar Registros de Presença
+        const registrosColRef = collection(db, 'registros');
+        const registrosSnapshot = await getDocs(registrosColRef);
+        const allRegistros = registrosSnapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+        
+        setAppState({ profiles: allProfiles, registros: allRegistros });
+    }
+
+    // FUNÇÕES DE AÇÃO
+
+    async function handleRegisterPresence(eventId) {
+        if (!db || !userId || !appState.userProfile) {
+            showMessage("Erro: Sem dados de utilizador.", 'error');
+            return;
+        }
+        
+        try {
+            const registroColRef = collection(db, 'registros');
+            
+            // Verifica se já registou
+            const q = query(registroColRef, 
+                where("eventoId", "==", eventId),
+                where("perfilId", "==", userId)
+            );
+            const existing = await getDocs(q);
+            
+            if (existing.empty) {
+                await addDoc(registroColRef, {
+                    eventoId: eventId,
+                    perfilId: userId,
+                    nomePerfil: appState.userProfile.nome,
+                    funcaoPerfil: appState.userProfile.funcao,
+                    timestamp: serverTimestamp()
+                });
+                showMessage(`Presença registada com sucesso no evento! (${appState.eventos.find(e => e.id === eventId).nome})`, 'success');
+            } else {
+                showMessage("A sua presença neste evento já está registada.", 'error');
+            }
+
+        } catch (error) {
+            console.error("Erro ao registar presença:", error);
+            showMessage("Erro ao tentar registar presença.", 'error');
+        }
+    }
+
+    async function handleUpdateProfile(event) {
+        event.preventDefault();
+        const nome = document.getElementById('profile-nome').value.trim();
+        if (!nome) {
+            showMessage("O nome não pode estar vazio.", 'error');
+            return;
+        }
+
+        try {
+            await updateDoc(doc(db, 'perfis', userId), { nome: nome });
+            showMessage("Perfil atualizado com sucesso!", 'success');
+        } catch (error) {
+            console.error("Erro ao atualizar perfil:", error);
+            showMessage("Erro ao atualizar perfil.", 'error');
+        }
+    }
+
+    async function handleAdminUpdateProfile(profileId, newFuncao) {
+        if (profileId === userId) {
+            showMessage("Não pode alterar a sua própria função de administrador por esta interface.", 'error');
+            return;
+        }
+        try {
+            await updateDoc(doc(db, 'perfis', profileId), { funcao: parseInt(newFuncao) });
+            showMessage("Função do perfil atualizada!", 'success');
+            loadAdminData(); // Recarrega os dados do admin
+        } catch (error) {
+            console.error("Erro ao atualizar função:", error);
+            showMessage("Erro ao atualizar função.", 'error');
+        }
+    }
+
+    // RENDERIZAÇÃO DA UI
+
+    function renderHeader() {
+        const isAdmin = appState.userProfile && appState.userProfile.funcao === ROLES.ADMINISTRADOR;
+        
+        return `
+            <header class="bg-white shadow-md sticky top-0 z-10">
+                <div class="max-w-6xl mx-auto px-4 sm:px-6 lg:px-8">
+                    <div class="flex justify-between items-center py-4">
+                        <h1 class="text-2xl font-bold text-indigo-700">Registro Fiel</h1>
+                        <div class="flex items-center space-x-4">
+                            <span id="user-id-display" class="text-xs text-gray-500 bg-gray-100 p-2 rounded-lg">
+                                ID: ${userId ? userId.substring(0, 8) + '...' : 'A carregar...'}
+                            </span>
+                        </div>
+                    </div>
+                    <nav class="flex space-x-6 border-t pt-2">
+                        <button onclick="setAppState({currentPage: 'presenca'})" class="tab-button ${appState.currentPage === 'presenca' ? 'active' : ''} pb-2 hover:text-indigo-700 transition duration-150">Presença</button>
+                        <button onclick="setAppState({currentPage: 'perfil'})" class="tab-button ${appState.currentPage === 'perfil' ? 'active' : ''} pb-2 hover:text-indigo-700 transition duration-150">Meu Perfil</button>
+                        ${isAdmin ? `<button onclick="setAppState({currentPage: 'admin'}); loadAdminData();" class="tab-button ${appState.currentPage === 'admin' ? 'active' : ''} pb-2 text-red-600 hover:text-red-700 transition duration-150">Painel Admin</button>` : ''}
+                    </nav>
+                </div>
+            </header>
+        `;
+    }
+
+    function renderContent() {
+        if (appState.loading) {
+            return `<div class="p-10 text-center text-xl text-indigo-600">${appState.loadingMessage}</div>`;
+        }
+        if (!appState.userProfile) {
+             return `<div class="p-10 text-center text-red-600">Erro: Perfil não carregado.</div>`;
+        }
+
+        switch (appState.currentPage) {
+            case 'presenca':
+                return renderPresencaPage();
+            case 'perfil':
+                return renderPerfilPage();
+            case 'admin':
+                return renderAdminPage();
+            default:
+                return renderPresencaPage();
+        }
+    }
+
+    function renderPresencaPage() {
+        return `
+            <div class="max-w-4xl mx-auto mt-8 p-6 bg-white rounded-xl shadow-2xl">
+                <h2 class="text-3xl font-bold text-gray-900 mb-6 border-b pb-2">Registro de Presença</h2>
+                ${appState.eventos.length === 0 ? '<div class="text-center p-6 text-gray-500">Nenhum evento agendado.</div>' : ''}
+                
+                <div class="space-y-4">
+                    ${appState.eventos.map(evento => {
+                        const isRegistered = appState.registros.some(r => r.eventoId === evento.id && r.perfilId === userId);
+                        return `
+                            <div class="flex flex-col sm:flex-row justify-between items-start sm:items-center p-4 bg-gray-50 rounded-lg border-l-4 ${isRegistered ? 'border-green-500' : 'border-indigo-500'} shadow-sm">
+                                <div class="flex-1 min-w-0 mb-2 sm:mb-0">
+                                    <p class="text-xl font-semibold text-gray-800">${evento.nome}</p>
+                                    <p class="text-sm text-gray-500">🗓️ ${getFormattedDate(evento.dataEvento)}</p>
+                                </div>
+                                <div>
+                                    <button 
+                                        onclick="handleRegisterPresence('${evento.id}')"
+                                        class="py-2 px-4 text-sm font-medium rounded-lg transition duration-200 ${isRegistered 
+                                            ? 'bg-green-500 text-white cursor-not-allowed opacity-70' 
+                                            : 'bg-indigo-600 text-white hover:bg-indigo-700'}"
+                                        ${isRegistered ? 'disabled' : ''}
+                                    >
+                                        ${isRegistered ? 'Presença Registada' : 'Confirmar Presença'}
+                                    </button>
+                                </div>
+                            </div>
+                        `;
+                    }).join('')}
+                </div>
+            </div>
+        `;
+    }
+
+    function renderPerfilPage() {
+        const profile = appState.userProfile;
+        if (!profile) return '';
+
+        return `
+            <div class="max-w-xl mx-auto mt-8 p-6 bg-white rounded-xl shadow-2xl">
+                <h2 class="text-3xl font-bold text-gray-900 mb-6 border-b pb-2">O Meu Perfil</h2>
+                
+                <div class="mb-4 p-4 bg-indigo-50 rounded-lg border border-indigo-200">
+                    <p class="text-lg font-medium text-indigo-800">Sua Função Atual: <span class="font-bold">${getRoleName(profile.funcao)}</span></p>
+                    <p class="text-sm text-indigo-600">Data de Criação: ${getFormattedDate(profile.createdAt)}</p>
+                </div>
+
+                <form id="profile-form">
+                    <div class="mb-4">
+                        <label for="profile-nome" class="block text-sm font-medium text-gray-700">Seu Nome</label>
+                        <input type="text" id="profile-nome" value="${profile.nome}" required class="mt-1 block w-full p-3 border border-gray-300 rounded-lg shadow-sm focus:ring-indigo-500 focus:border-indigo-500">
+                    </div>
+                    <button type="submit" class="w-full py-3 bg-indigo-600 text-white font-semibold rounded-lg shadow-md hover:bg-indigo-700 transition duration-200">
+                        Guardar Alterações
+                    </button>
+                </form>
+            </div>
+        `;
+    }
+
+    function renderAdminPage() {
+        const profile = appState.userProfile;
+        if (!profile || profile.funcao !== ROLES.ADMINISTRADOR) {
+            return `<div class="p-10 text-center text-red-600">Acesso Negado. Apenas para Administradores.</div>`;
+        }
+
+        // Se os dados do admin ainda não foram carregados, carrega-os e mostra loading.
+        if (!appState.profiles || appState.profiles.length === 0) {
+             loadAdminData(); // Tenta carregar novamente
+             return `<div class="p-10 text-center text-xl text-indigo-600">A carregar dados do Painel Admin...</div>`;
+        }
+
+        const isAdmin = appState.userProfile.funcao === ROLES.ADMINISTRADOR;
+
+        return `
+            <div class="max-w-6xl mx-auto mt-8 p-6 bg-white rounded-xl shadow-2xl">
+                <h2 class="text-3xl font-bold text-red-700 mb-6 border-b pb-2">Painel de Administração</h2>
+                
+                <div id="admin-tabs" class="mb-6 flex space-x-4">
+                    <button onclick="setAppState({adminView: 'profiles'})" class="tab-button ${appState.adminView === 'profiles' || !appState.adminView ? 'active' : ''} pb-2 hover:text-gray-700">Gestão de Perfis (${appState.profiles.length})</button>
+                    <button onclick="setAppState({adminView: 'events'})" class="tab-button ${appState.adminView === 'events' ? 'active' : ''} pb-2 hover:text-gray-700">Gestão de Eventos (${appState.eventos.length})</button>
+                    <button onclick="setAppState({adminView: 'reports'})" class="tab-button ${appState.adminView === 'reports' ? 'active' : ''} pb-2 hover:text-gray-700">Relatórios de Presença</button>
+                </div>
+
+                ${renderAdminContent()}
+            </div>
+        `;
+    }
+
+    function renderAdminContent() {
+        switch (appState.adminView) {
+            case 'events':
+                return renderAdminEvents();
+            case 'reports':
+                return renderAdminReports();
+            case 'profiles':
+            default:
+                return renderAdminProfiles();
+        }
+    }
+
+    function renderAdminProfiles() {
+        return `
+            <h3 class="text-2xl font-semibold mb-4 text-gray-700">Gestão de Funções de Utilizadores</h3>
+            <div class="overflow-x-auto bg-gray-50 p-4 rounded-lg shadow-inner">
+                <table class="min-w-full divide-y divide-gray-200">
+                    <thead class="bg-gray-100">
+                        <tr>
+                            <th class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">ID / Nome</th>
+                            <th class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Função Atual</th>
+                            <th class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Mudar Função</th>
+                        </tr>
+                    </thead>
+                    <tbody class="bg-white divide-y divide-gray-200">
+                        ${appState.profiles.map(p => `
+                            <tr class="${p.id === userId ? 'bg-yellow-50 font-bold' : ''}">
+                                <td class="px-6 py-4 whitespace-nowrap">
+                                    <p class="text-sm font-medium text-gray-900">${p.nome}</p>
+                                    <p class="text-xs text-gray-500">${p.id.substring(0, 12)}...</p>
+                                </td>
+                                <td class="px-6 py-4 whitespace-nowrap text-sm text-gray-500">${getRoleName(p.funcao)}</td>
+                                <td class="px-6 py-4 whitespace-nowrap">
+                                    <select onchange="handleAdminUpdateProfile('${p.id}', this.value)" class="p-2 border rounded-lg text-sm bg-white focus:ring-indigo-500 focus:border-indigo-500" ${p.id === userId ? 'disabled' : ''}>
+                                        ${Object.entries(ROLES).map(([key, value]) => `
+                                            <option value="${value}" ${p.funcao === value ? 'selected' : ''}>
+                                                ${ROLE_NAMES[value]}
+                                            </option>
+                                        `).join('')}
+                                    </select>
+                                </td>
+                            </tr>
+                        `).join('')}
+                    </tbody>
+                </table>
+            </div>
+        `;
+    }
+
+    function renderAdminEvents() {
+        return `
+            <h3 class="text-2xl font-semibold mb-4 text-gray-700">Gestão de Eventos</h3>
+            
+            <!-- Formulário Adicionar Evento -->
+            <div class="bg-indigo-50 p-6 rounded-lg mb-6 shadow-md">
+                <h4 class="text-xl font-bold text-indigo-700 mb-3">Criar Novo Evento</h4>
+                <form id="add-event-form" class="space-y-4">
+                    <input type="text" id="event-nome" placeholder="Nome do Evento (ex: Culto de Domingo)" required class="w-full p-3 border rounded-lg">
+                    <input type="date" id="event-data" required class="w-full p-3 border rounded-lg">
+                    <button type="submit" class="w-full py-2 px-4 bg-indigo-600 text-white font-semibold rounded-lg hover:bg-indigo-700">Criar Evento</button>
+                </form>
+            </div>
+
+            <!-- Lista de Eventos Existentes -->
+            <div class="space-y-3">
+                ${appState.eventos.map(e => `
+                    <div class="flex justify-between items-center p-4 bg-white rounded-lg border shadow-sm">
+                        <div>
+                            <p class="text-lg font-semibold">${e.nome}</p>
+                            <p class="text-sm text-gray-500">Data: ${getFormattedDate(e.dataEvento)}</p>
+                        </div>
+                        <button onclick="handleDeleteEvent('${e.id}')" class="text-red-500 hover:text-red-700 transition">
+                            <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16"></path></svg>
+                        </button>
+                    </div>
+                `).join('')}
+            </div>
+        `;
+    }
+
+    async function handleAddEvent(event) {
+        event.preventDefault();
+        const nome = document.getElementById('event-nome').value.trim();
+        const dataStr = document.getElementById('event-data').value;
+        
+        if (!nome || !dataStr) return showMessage("Preencha todos os campos.", 'error');
+
+        try {
+            await addDoc(collection(db, 'eventos'), {
+                nome: nome,
+                dataEvento: new Date(dataStr), // Guarda como timestamp
+                createdAt: serverTimestamp()
+            });
+            showMessage("Evento criado com sucesso!", 'success');
+            document.getElementById('add-event-form').reset();
+        } catch (error) {
+            console.error("Erro ao criar evento:", error);
+            showMessage("Erro ao criar evento.", 'error');
+        }
+    }
+
+    async function handleDeleteEvent(eventId) {
+        if (!db) return;
+        if (!confirm('Tem certeza que deseja eliminar este evento e todos os seus registros de presença?')) return;
+
+        try {
+            // 1. Eliminar Registros de Presença associados (para evitar órfãos)
+            const q = query(collection(db, 'registros'), where("eventoId", "==", eventId));
+            const snapshot = await getDocs(q);
+            snapshot.forEach(async (doc) => {
+                await deleteDoc(doc.ref);
+            });
+
+            // 2. Eliminar o Evento
+            await deleteDoc(doc(db, 'eventos', eventId));
+
+            showMessage("Evento e registros associados eliminados com sucesso.", 'success');
+        } catch (error) {
+            console.error("Erro ao eliminar evento:", error);
+            showMessage("Erro ao eliminar evento.", 'error');
+        }
+    }
+
+    function renderAdminReports() {
+        
+        const registrosPorEvento = appState.registros.reduce((acc, reg) => {
+            if (!acc[reg.eventoId]) acc[reg.eventoId] = [];
+            acc[reg.eventoId].push(reg);
+            return acc;
+        }, {});
+
+        return `
+            <h3 class="text-2xl font-semibold mb-4 text-gray-700">Relatórios de Presença</h3>
+
+            <div class="space-y-6">
+                ${appState.eventos.map(evento => {
+                    const registros = registrosPorEvento[evento.id] || [];
+                    const totalPresenca = registros.length;
+                    
+                    // Contagem por Função
+                    const countByRole = registros.reduce((acc, reg) => {
+                        const roleName = getRoleName(reg.funcaoPerfil);
+                        acc[roleName] = (acc[roleName] || 0) + 1;
+                        return acc;
+                    }, {});
+                    const rolesSummary = Object.entries(countByRole).map(([name, count]) => 
+                        `<span class="text-sm bg-gray-200 px-2 py-1 rounded-full">${name}: ${count}</span>`
+                    ).join(' ');
+
+                    return `
+                        <div class="bg-gray-50 p-6 rounded-lg shadow-lg border border-gray-200">
+                            <h4 class="text-xl font-bold text-indigo-700">${evento.nome}</h4>
+                            <p class="text-sm text-gray-500 mb-3">Data: ${getFormattedDate(evento.dataEvento)}</p>
+                            
+                            <div class="bg-indigo-100 p-3 rounded-md mb-4 flex justify-between items-center">
+                                <p class="text-lg font-bold text-indigo-800">Total de Presenças:</p>
+                                <span class="text-3xl font-extrabold text-indigo-900">${totalPresenca}</span>
+                            </div>
+
+                            <div class="mb-4 space-x-2">
+                                ${rolesSummary}
+                            </div>
+
+                            <details class="text-gray-700">
+                                <summary class="font-semibold cursor-pointer hover:text-indigo-600 transition">Ver Lista Detalhada (${totalPresenca})</summary>
+                                <ul class="mt-3 space-y-2 max-h-60 overflow-y-auto p-2 bg-white border rounded-lg">
+                                    ${registros.length === 0 ? '<li class="text-gray-500">Nenhuma presença registada ainda.</li>' : ''}
+                                    ${registros.map(reg => `
+                                        <li class="flex justify-between items-center border-b pb-1">
+                                            <span class="text-sm">${reg.nomePerfil}</span>
+                                            <span class="text-xs font-medium text-indigo-600">${getRoleName(reg.funcaoPerfil)}</span>
+                                        </li>
+                                    `).join('')}
+                                </ul>
+                            </details>
+                        </div>
+                    `;
+                }).join('')}
+            </div>
+        `;
+    }
+
+    function renderApp() {
+        const appContainer = document.getElementById('app');
+        if (!appContainer) return;
+
+        appContainer.innerHTML = `
+            ${renderHeader()}
+            <main class="max-w-6xl mx-auto px-4 sm:px-6 lg:px-8 py-8">
+                <div id="app-message"></div>
+                ${renderContent()}
+            </main>
+        `;
+
+        // Adiciona listeners para formulários após a renderização
+        if (appState.currentPage === 'perfil') {
+            document.getElementById('profile-form')?.addEventListener('submit', handleUpdateProfile);
+        }
+        if (appState.currentPage === 'admin' && appState.adminView === 'events') {
+            document.getElementById('add-event-form')?.addEventListener('submit', handleAddEvent);
+        }
+    }
+
+    // INÍCIO DA APLICAÇÃO
+    initializeFirebase();
+
+    // Exporta para que funções inline (onclick) possam ser usadas
+    window.setAppState = setAppState;
+    window.handleRegisterPresence = handleRegisterPresence;
+    window.handleUpdateProfile = handleUpdateProfile;
+    window.handleAdminUpdateProfile = handleAdminUpdateProfile;
+    window.loadAdminData = loadAdminData;
+    window.handleDeleteEvent = handleDeleteEvent;
+
+</script>
+
+</body>
+</html>
